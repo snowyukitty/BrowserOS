@@ -1475,26 +1475,34 @@ impl BrowserView {
         let opened = self
             .finish_created_page(created, opts.tab_group_id, url)
             .await;
-        if opened.is_err()
+        if let Err(error) = &opened
             && let Some(target) = created_target
         {
-            // The tab exists but the open failed, so nothing will ever own or close it.
-            self.discard_failed_open(&target).await;
+            // MCP retries a vanished default group ungrouped. A failed close would
+            // leave that retry free to create a second tab.
+            let closed = self.discard_failed_open(&target).await;
+            if !closed && matches!(error, CoreError::Target(TargetError::GroupOutOfScope(_))) {
+                return Err(CoreError::Message(format!(
+                    "{error}. The new tab may still be open. List tabs before opening another."
+                )));
+            }
         }
         opened
     }
 
-    /// Closes a tab a failed open created and drops what the registry kept for it.
-    async fn discard_failed_open(&self, target: &str) {
-        let _ = self
+    /// Drop the failed open's receipt even if the browser did not acknowledge the close.
+    async fn discard_failed_open(&self, target: &str) -> bool {
+        let closed = self
             .cdp("Browser.closeTab", json!({"targetId": target}), None)
-            .await;
+            .await
+            .is_ok();
         if let Ok(mut receipts) = self.creation_receipts.write() {
             receipts.retain(|_, creation| creation.original.target_id.as_str() != target);
         }
         if let Ok(guard) = self.epoch_guard() {
             let _ = self.session.pages.list_with_epoch(guard).await;
         }
+        closed
     }
 
     /// Registers a tab `open_page` just created, groups it and loads `url` into it.

@@ -44,6 +44,7 @@ struct NativeFixture {
     /// Chromium removes a group with its last tab; this drops the named group, and ungroups
     /// its tabs, as a tab is created, after the group was checked but before the tab joins.
     drop_group_on_create: Option<String>,
+    fail_close: bool,
 }
 
 struct FixtureConnection {
@@ -121,6 +122,7 @@ impl FixtureConnection {
                 after_layout_metrics: None,
                 after_interception: None,
                 drop_group_on_create: None,
+                fail_close: false,
             }),
         })
     }
@@ -425,6 +427,10 @@ impl FixtureConnection {
                 }
                 Ok(json!({}))
             }
+            "Browser.closeTab" if state.fail_close => Err(CdpError::Protocol {
+                code: -1,
+                message: "close failed".into(),
+            }),
             "Page.enable"
             | "DOM.enable"
             | "Runtime.enable"
@@ -2671,9 +2677,7 @@ fn an_emitted_event_reaches_its_targeted_subscriber_and_not_the_broadcast() -> a
     Ok(())
 }
 
-#[tokio::test]
-async fn inherited_group_gone_mid_open_reopens_ungrouped_and_closes_the_first_tab()
--> anyhow::Result<()> {
+async fn disappearing_group() -> anyhow::Result<(Arc<FixtureConnection>, ToolCtx)> {
     let connection = FixtureConnection::new();
     let session = BrowserSession::new_with_native(
         connection.clone(),
@@ -2688,11 +2692,44 @@ async fn inherited_group_gone_mid_open_reopens_ungrouped_and_closes_the_first_ta
     store.set(selected).await.map_err(anyhow::Error::msg)?;
     let mut captured = ctx(session, store).await?;
     captured.defaults.default_tab_group_id = Some("group-eng".to_string());
+    connection.change(|state| state.drop_group_on_create = Some("group-eng".into()));
+    Ok((connection, captured))
+}
+
+#[tokio::test]
+async fn inherited_group_gone_does_not_reopen_if_cleanup_fails() -> anyhow::Result<()> {
+    for (tool, args) in [
+        ("tabs", json!({ "action": "new" })),
+        (
+            "run",
+            json!({ "code": "await browser.open('about:blank');" }),
+        ),
+    ] {
+        let (connection, captured) = disappearing_group().await?;
+        connection.change(|state| state.fail_close = true);
+        let result = call(&captured, tool, args).await?;
+        let calls = connection.calls();
+        let count = |method: &str| calls.iter().filter(|call| call.method == method).count();
+        assert_eq!(count("Browser.closeTab"), 1, "{tool}");
+        assert_eq!(count("Browser.createTab"), 1, "{tool}");
+        assert!(result.is_error, "{tool}: {}", text(&result));
+        assert!(
+            text(&result).contains("may still be open"),
+            "{tool}: {}",
+            text(&result)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_group_gone_mid_open_reopens_ungrouped_and_closes_the_first_tab()
+-> anyhow::Result<()> {
+    let (connection, captured) = disappearing_group().await?;
     let mut tabs_before = Vec::new();
     connection.change(|state| {
         tabs_before = state.tabs.iter().map(|tab| tab["tabId"].clone()).collect();
     });
-    connection.change(|state| state.drop_group_on_create = Some("group-eng".into()));
 
     let opened = call(&captured, "tabs", json!({ "action": "new" })).await?;
     assert!(!opened.is_error, "{}", text(&opened));
